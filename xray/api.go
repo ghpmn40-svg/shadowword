@@ -14,7 +14,8 @@ import (
 	"github.com/mhsanaei/3x-ui/v2/logger"
 	"github.com/mhsanaei/3x-ui/v2/util/common"
 
-	"github.com/xtls/xray-core/app/proxyman/command"
+	"	"github.com/xtls/xray-core/app/proxyman/command"
+	routerCommand "github.com/xtls/xray-core/app/router/command""
 	statsService "github.com/xtls/xray-core/app/stats/command"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
@@ -32,6 +33,7 @@ import (
 // XrayAPI is a gRPC client for managing Xray core configuration, inbounds, outbounds, and statistics.
 type XrayAPI struct {
 	HandlerServiceClient *command.HandlerServiceClient
+	RoutingServiceClient *routerCommand.RoutingServiceClient
 	StatsServiceClient   *statsService.StatsServiceClient
 	grpcClient           *grpc.ClientConn
 	isConnected          bool
@@ -81,9 +83,11 @@ func (x *XrayAPI) Init(apiPort int) error {
 	x.isConnected = true
 
 	hsClient := command.NewHandlerServiceClient(conn)
+	rsClient := routerCommand.NewRoutingServiceClient(conn)
 	ssClient := statsService.NewStatsServiceClient(conn)
 
 	x.HandlerServiceClient = &hsClient
+	x.RoutingServiceClient = &rsClient
 	x.StatsServiceClient = &ssClient
 
 	return nil
@@ -95,6 +99,7 @@ func (x *XrayAPI) Close() {
 		x.grpcClient.Close()
 	}
 	x.HandlerServiceClient = nil
+	x.RoutingServiceClient = nil
 	x.StatsServiceClient = nil
 	x.isConnected = false
 }
@@ -509,4 +514,34 @@ func mapToSlice[T any](m map[string]*T) []*T {
 		result = append(result, v)
 	}
 	return result
+}
+
+// AddRoutingRule appends one routing rule (JSON, same shape as a config
+// routing.rules entry) to the running core without a restart.
+func (x *XrayAPI) AddRoutingRule(ruleJSON []byte) error {
+	if x.RoutingServiceClient == nil {
+		return fmt.Errorf("xray api is not connected")
+	}
+	var rc conf.RouterConfig
+	rc.RuleList = []json.RawMessage{ruleJSON}
+	built, err := rc.Build()
+	if err != nil {
+		return err
+	}
+	client := *x.RoutingServiceClient
+	_, err = client.AddRule(context.Background(), &routerCommand.AddRuleRequest{
+		Config:       serial.ToTypedMessage(built),
+		ShouldAppend: true,
+	})
+	return err
+}
+
+// RemoveRoutingRule removes routing rules carrying ruleTag from the running core.
+func (x *XrayAPI) RemoveRoutingRule(ruleTag string) error {
+	if x.RoutingServiceClient == nil {
+		return fmt.Errorf("xray api is not connected")
+	}
+	client := *x.RoutingServiceClient
+	_, err := client.RemoveRule(context.Background(), &routerCommand.RemoveRuleRequest{RuleTag: ruleTag})
+	return err
 }
