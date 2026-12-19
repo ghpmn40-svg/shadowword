@@ -43,11 +43,17 @@ jobs:
           # the cgo/sqlite objects with a higher ISA level, which made glibc
           # refuse to exec the binary: "CPU ISA level is lower than required".
           GOAMD64: v1
-          CGO_CFLAGS: -march=x86-64 -mtune=generic
-          CGO_CXXFLAGS: -march=x86-64 -mtune=generic
         run: |
           chmod +x build.sh
           ./build.sh
+          # Recompile only the panel with baseline C flags. Passing
+          # CGO_CFLAGS to the full build leaks into the Docker daemon-bundle
+          # build and kills it (exit 4 after ocserv); the bundle and Xray
+          # core from the first pass are already baseline (Alpine gcc /
+          # GOAMD64=v1), only the panel's cgo objects need the march pin.
+          CGO_CFLAGS="-march=x86-64 -mtune=generic" \
+          CGO_CXXFLAGS="-march=x86-64 -mtune=generic" \
+            ./build.sh --quick
           ls -lh build/out/
 
       - name: Verify CPU baseline
