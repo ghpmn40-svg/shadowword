@@ -388,10 +388,15 @@ func (s *Server) startTask() {
 	// self-update re-execs in place (same PID), leaving the old Xray alive and holding
 	// its ports; without this the fresh Xray fails to bind and loops in the error
 	// state. Mirrors the daemon reap the Init* calls above already do via procmgr.
-	s.xrayService.ReapOrphanXray()
-	err := s.xrayService.RestartXray(true)
-	if err != nil {
-		logger.Warning("start xray failed:", err)
+	// Adopt a core left running by the previous panel instance when there is
+	// one: reaping and restarting it would drop every live connection for a
+	// panel restart that changed nothing about the core.
+	if !s.xrayService.AdoptOrphanXray() {
+		s.xrayService.ReapOrphanXray()
+		err := s.xrayService.RestartXray(true)
+		if err != nil {
+			logger.Warning("start xray failed:", err)
+		}
 	}
 	// Check whether xray is running every second
 	s.cron.AddJob("@every 1s", job.NewCheckXrayRunningJob())
