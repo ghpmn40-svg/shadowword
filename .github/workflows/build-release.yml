@@ -57,9 +57,11 @@ jobs:
           # Recompile the panel inside Debian bookworm (baseline glibc).
           docker run --rm -v "$PWD":/src -w /src \
             -e GOAMD64=v1 \
+            -e GOTOOLCHAIN=auto \
+            -e GOFLAGS=-buildvcs=false \
             -e CGO_CFLAGS="-march=x86-64 -mtune=generic" \
             -e CGO_CXXFLAGS="-march=x86-64 -mtune=generic" \
-            golang:bookworm ./build.sh --quick
+            golang:bookworm bash -xc 'go version; git config --global --add safe.directory /src; ./build.sh --quick'
           ls -lh build/out/
 
       - name: Verify CPU baseline
