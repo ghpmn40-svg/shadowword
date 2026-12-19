@@ -8,7 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v2/logger"
@@ -37,6 +41,7 @@ type XrayAPI struct {
 	StatsServiceClient   *statsService.StatsServiceClient
 	grpcClient           *grpc.ClientConn
 	isConnected          bool
+	apiPort              int
 }
 
 func getRequiredUserString(user map[string]any, key string) (string, error) {
@@ -81,6 +86,7 @@ func (x *XrayAPI) Init(apiPort int) error {
 
 	x.grpcClient = conn
 	x.isConnected = true
+	x.apiPort = apiPort
 
 	hsClient := command.NewHandlerServiceClient(conn)
 	rsClient := routerCommand.NewRoutingServiceClient(conn)
@@ -517,31 +523,61 @@ func mapToSlice[T any](m map[string]*T) []*T {
 }
 
 // AddRoutingRule appends one routing rule (JSON, same shape as a config
-// routing.rules entry) to the running core without a restart.
+// routing.rules entry) to the running core without a restart. It goes
+// through the bundled core binary's own `api adrules` client: the panel's
+// gRPC AddRule is rejected by the bundled core with "cannot parse invalid
+// wire-format data" (proto mismatch between the panel's xray-core library
+// and the bundled core), while the core's own client always matches.
 func (x *XrayAPI) AddRoutingRule(ruleJSON []byte) error {
-	if x.RoutingServiceClient == nil {
-		return fmt.Errorf("xray api is not connected")
-	}
-	var rc conf.RouterConfig
-	rc.RuleList = []json.RawMessage{ruleJSON}
-	built, err := rc.Build()
+	payload, err := json.Marshal(map[string]any{
+		"routing": map[string]any{"rules": []json.RawMessage{ruleJSON}},
+	})
 	if err != nil {
 		return err
 	}
-	client := *x.RoutingServiceClient
-	_, err = client.AddRule(context.Background(), &routerCommand.AddRuleRequest{
-		Config:       serial.ToTypedMessage(built),
-		ShouldAppend: true,
-	})
-	return err
+	f, err := os.CreateTemp("", "vpn-ui-rule-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(payload); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return x.runCoreAPI("adrules", "-append", f.Name())
 }
 
 // RemoveRoutingRule removes routing rules carrying ruleTag from the running core.
 func (x *XrayAPI) RemoveRoutingRule(ruleTag string) error {
-	if x.RoutingServiceClient == nil {
+	return x.runCoreAPI("rmrules", ruleTag)
+}
+
+func (x *XrayAPI) runCoreAPI(args ...string) error {
+	if x.apiPort <= 0 {
 		return fmt.Errorf("xray api is not connected")
 	}
-	client := *x.RoutingServiceClient
-	_, err := client.RemoveRule(context.Background(), &routerCommand.RemoveRuleRequest{RuleTag: ruleTag})
-	return err
+	bin := ""
+	for _, cand := range []string{"bin/xray-linux-amd64", "/opt/vpn-ui/bin/xray-linux-amd64"} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			bin = cand
+			break
+		}
+	}
+	if bin == "" {
+		return fmt.Errorf("bundled xray binary not found")
+	}
+	if abs, err := filepath.Abs(bin); err == nil {
+		bin = abs
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	full := append([]string{"api", args[0], fmt.Sprintf("--server=127.0.0.1:%d", x.apiPort)}, args[1:]...)
+	out, err := exec.CommandContext(ctx, bin, full...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
