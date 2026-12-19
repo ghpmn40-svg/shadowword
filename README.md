@@ -1,3 +1,13 @@
+## نصب با یک دستور (نسخه اصلاح‌شده، بدون باگ ری‌استارت)
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/ghpmn40-svg/vpn-ui-no-restart-fix/main/install.sh)
+```
+
+ساخت یا ویرایش کاربر در این نسخه OpenVPN و Xray را ری‌استارت نمی‌کند و اشتراک‌ها قطع نمی‌شوند.
+
+---
+
 [English](/README.md) | [فارسی](/README_FA.md) | [العربية](/README_AR.md) | [中文](/README_ZH.md) | [Español](/README_ES.md) | [Русский](/README_RU.md) | [Türkçe](/README_TR.md)
 
 <p align="center">
