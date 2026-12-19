@@ -234,6 +234,11 @@ func (a *InboundController) openVpnChanged(clientOnly bool) {
 			logger.Warning("OpenVPN: service restart failed:", err)
 		}
 		a.xrayService.SetToNeedRestart()
+	} else {
+		// The new/edited account's device IPs are not in the running core's
+		// valid-source backstop list yet; without this it connects but its
+		// traffic hits the blackhole. Hot-sync the rules via the Xray API.
+		a.xrayService.SyncVpnRoutingHot()
 	}
 	a.openvpnService.KillDisabledSessions()
 }
