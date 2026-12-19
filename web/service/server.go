@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -1456,6 +1457,19 @@ func (s *ServerService) UpdateGeofile(fileName string) error {
 	}
 	tracked := geofileRunBegin(queue)
 
+	// Remember what each file looked like so Xray is only restarted when a download
+	// actually replaced something (a 304 leaves size and mtime alone).
+	geoSig := func() string {
+		var b strings.Builder
+		for _, n := range queue {
+			if fi, e := os.Stat(filepath.Join(config.GetBinFolderPath(), n)); e == nil {
+				fmt.Fprintf(&b, "%s:%d:%d;", n, fi.Size(), fi.ModTime().UnixNano())
+			}
+		}
+		return b.String()
+	}
+	geoBefore := geoSig()
+
 	var errorMessages []string
 	for _, name := range queue {
 		if tracked {
@@ -1473,9 +1487,10 @@ func (s *ServerService) UpdateGeofile(fileName string) error {
 		geofileRunCurrent("")
 	}
 
-	err := s.RestartXrayService()
-	if err != nil {
-		errorMessages = append(errorMessages, fmt.Sprintf("Updated Geofile '%s' but Failed to start Xray: %v", fileName, err))
+	if geoSig() != geoBefore {
+		if err := s.RestartXrayService(); err != nil {
+			errorMessages = append(errorMessages, fmt.Sprintf("Updated Geofile '%s' but Failed to start Xray: %v", fileName, err))
+		}
 	}
 
 	if len(errorMessages) > 0 {

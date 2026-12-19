@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -397,6 +399,23 @@ func geofileDownloadLock(name string) *sync.Mutex {
 	return mu
 }
 
+// fileContentHash returns the SHA-256 of a file, or "" when it cannot be read.
+// Geo refresh compares content, not mtime: a server that ignores
+// If-Modified-Since answers 200 with byte-identical data, and treating that as
+// a change restarted Xray (dropping every live connection) for nothing.
+func fileContentHash(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // downloadGeofile fetches one geo data file into bin/, skipping the transfer
 // when the local copy is already current (conditional GET on its mtime).
 //
@@ -526,6 +545,12 @@ func downloadGeofile(entry geofileEntry, maxTime time.Duration) error {
 	if err != nil {
 		os.Remove(tmpPath)
 		return common.NewErrorf("Failed to save Geofile %s: %v", destPath, err)
+	}
+	if localUsable && fileContentHash(tmpPath) == fileContentHash(destPath) {
+		// Byte-identical refresh: leave the live file (and its mtime) alone so
+		// the caller sees no change and does not restart Xray.
+		os.Remove(tmpPath)
+		return nil
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		os.Remove(tmpPath)

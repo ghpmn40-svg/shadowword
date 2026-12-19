@@ -1,8 +1,12 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -117,8 +121,10 @@ type managedProc struct {
 	env     []string
 	dir     string
 	cmd     *exec.Cmd
-	stopped bool // Stop() called → suppress auto-restart
-	gen     int  // bumped on every (re)start/stop; supervisors compare against it
+	stopped bool   // Stop() called → suppress auto-restart
+	gen     int    // bumped on every (re)start/stop; supervisors compare against it
+	adopted bool   // process was already running when the panel (re)started
+	sig     string // hash of bin/args + config-file contents at launch/adoption
 }
 
 // ProcManager supervises the bundled VPN daemons as child processes.
@@ -151,6 +157,16 @@ func (m *ProcManager) Start(name, bin string, args, env []string, dir string) er
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// Already running exactly this daemon with exactly this config: leave it
+	// alone. RestartServices is called on every reconcile, and replacing a
+	// healthy OpenVPN here drops every connected tunnel for nothing. A config
+	// edit changes the signature and still restarts, as it must.
+	if !p.stopped && p.cmd != nil && p.cmd.Process != nil && p.cmd.ProcessState == nil &&
+		p.bin == bin && p.dir == dir && reflect.DeepEqual(p.args, args) &&
+		reflect.DeepEqual(p.env, env) && p.sig != "" && p.sig == procSig(bin, args) &&
+		syscall.Kill(p.cmd.Process.Pid, 0) == nil {
+		return nil
+	}
 	// Supersede any current instance/supervisor and stop it.
 	p.gen++
 	old := p.cmd
@@ -165,7 +181,122 @@ func (m *ProcManager) Start(name, bin string, args, env []string, dir string) er
 	}
 	p.bin, p.args, p.env, p.dir = bin, args, env, dir
 	p.stopped = false
+	p.adopted = false
+	p.sig = procSig(bin, args)
 	return p.launchLocked()
+}
+
+// procSig hashes the binary path, the argument list, and the contents of any
+// argument that is an existing file (the daemon config), so Start can tell
+// "same daemon, same config" from a real change.
+func procSig(bin string, args []string) string {
+	h := sha256.New()
+	h.Write([]byte(bin))
+	for _, a := range args {
+		h.Write([]byte{0})
+		h.Write([]byte(a))
+		if data, err := os.ReadFile(a); err == nil {
+			h.Write([]byte{0})
+			h.Write(data)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Adopt registers an already-running daemon (started by a previous panel
+// instance) under name without signalling it, so a panel restart or upgrade
+// keeps every tunnel on it connected. A poller watches for its exit and then
+// relaunches it like the normal supervisor would. Returns false when pid is
+// not alive or name is already managed and running.
+func (m *ProcManager) Adopt(name string, pid int, bin string, args, env []string, dir string) bool {
+	if pid <= 0 || syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	m.mu.Lock()
+	p := m.procs[name]
+	if p == nil {
+		p = &managedProc{name: name, log: &procLog{}}
+		m.procs[name] = p
+	}
+	m.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.stopped && p.cmd != nil && p.cmd.Process != nil && p.cmd.ProcessState == nil {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	p.gen++
+	p.bin, p.args, p.env, p.dir = bin, args, env, dir
+	p.cmd = &exec.Cmd{Process: proc}
+	p.stopped = false
+	p.adopted = true
+	p.sig = procSig(bin, args)
+	p.log.add("[procmgr] adopted already-running pid " + strconv.Itoa(pid))
+	logger.Infof("procmgr: adopted already-running %s (pid %d); tunnels on it stay connected", name, pid)
+	gen := p.gen
+	go p.superviseAdopted(pid, gen)
+	return true
+}
+
+// RefreshSigByPrefix re-baselines the config signature of adopted processes
+// after their config files were regenerated during panel startup. The running
+// daemon still serves its loaded config; the regenerated file applies at its
+// next real restart, and must not itself trigger one (that would drop every
+// tunnel the adoption just preserved).
+func (m *ProcManager) RefreshSigByPrefix(prefix string) {
+	for _, name := range m.namesWithPrefix(prefix) {
+		p := m.get(name)
+		if p == nil {
+			continue
+		}
+		p.mu.Lock()
+		if p.adopted {
+			p.sig = procSig(p.bin, p.args)
+		}
+		p.mu.Unlock()
+	}
+}
+
+// superviseAdopted polls an adopted process (not our child, so no Wait) and
+// relaunches it if it dies while still the current generation.
+func (p *managedProc) superviseAdopted(pid, gen int) {
+	for {
+		time.Sleep(2 * time.Second)
+		p.mu.Lock()
+		if gen != p.gen || p.stopped {
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Unlock()
+		if syscall.Kill(pid, 0) == nil {
+			continue
+		}
+		p.mu.Lock()
+		if gen != p.gen || p.stopped {
+			p.mu.Unlock()
+			return
+		}
+		logger.Warningf("procmgr: adopted %s (pid %d) exited — restarting in 5s", p.name, pid)
+		p.log.add("[procmgr] adopted process exited — restarting in 5s")
+		p.cmd = nil
+		p.adopted = false
+		restartGen := p.gen
+		p.mu.Unlock()
+		time.Sleep(5 * time.Second)
+		p.mu.Lock()
+		if p.stopped || p.gen != restartGen {
+			p.mu.Unlock()
+			return
+		}
+		p.gen++
+		p.sig = procSig(p.bin, p.args)
+		_ = p.launchLocked()
+		p.mu.Unlock()
+		return
+	}
 }
 
 // waitProcessExit blocks until pid has exited — and thus released its ports —
@@ -475,6 +606,37 @@ func disableUnitRecording(unit, core string) {
 // it is a no-op.
 var migrateOnce sync.Once
 
+// reapOrphanDaemons kills processes matching bin that the process manager
+// does NOT manage. Adopted daemons (previous panel instance, tunnels live)
+// are managed and must survive: the old unconditional pkill -KILL killed the
+// very OpenVPN processes adoption had just preserved.
+func reapOrphanDaemons(bin string) {
+	out, err := exec.Command("pgrep", "-f", bin).Output()
+	if err != nil {
+		return
+	}
+	managed := map[int]bool{}
+	for _, name := range procMgr.namesWithPrefix("") {
+		p := procMgr.get(name)
+		if p == nil {
+			continue
+		}
+		p.mu.Lock()
+		if p.cmd != nil && p.cmd.Process != nil && p.cmd.ProcessState == nil {
+			managed[p.cmd.Process.Pid] = true
+		}
+		p.mu.Unlock()
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		pid, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil || pid == os.Getpid() || managed[pid] {
+			continue
+		}
+		logger.Warningf("procmgr: reaping orphaned daemon pid %d (%s)", pid, bin)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
 func migrateFromSystemd() {
 	migrateOnce.Do(func() {
 		if !commandExists("systemctl") {
@@ -559,7 +721,7 @@ func migrateFromSystemd() {
 				if bin == "" {
 					continue // no bundle: whatever is running is the host's, not ours
 				}
-				_ = exec.Command("pkill", "-KILL", "-f", bin).Run()
+				reapOrphanDaemons(bin)
 			}
 			// Orphaned bundled pluto from a crashed panel (holds UDP 500/4500).
 			if usingBundledIpsec() {

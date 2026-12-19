@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v2/config"
@@ -72,6 +73,12 @@ type CustomGeoService struct {
 	updateAllGetAll  func() ([]model.CustomGeoResource, error)
 	updateAllApply   func(id int, onStartup bool) (string, error)
 	updateAllRestart func() error
+
+	// Set by the DEFAULT updateAllApply so TriggerUpdateAll knows whether any file
+	// really changed. A test-injected updateAllApply never touches these, and is then
+	// treated as "changed" (old behaviour).
+	defaultApplyRuns    atomic.Int64
+	defaultApplyChanged atomic.Int64
 }
 
 func NewCustomGeoService() *CustomGeoService {
@@ -79,7 +86,14 @@ func NewCustomGeoService() *CustomGeoService {
 		serverService: &ServerService{},
 	}
 	s.updateAllGetAll = s.GetAll
-	s.updateAllApply = s.applyDownloadAndPersist
+	s.updateAllApply = func(id int, onStartup bool) (string, error) {
+		name, changed, err := s.applyDownloadAndPersistChanged(id, onStartup)
+		s.defaultApplyRuns.Add(1)
+		if changed {
+			s.defaultApplyChanged.Add(1)
+		}
+		return name, err
+	}
 	s.updateAllRestart = func() error { return s.serverService.RestartXrayService() }
 	return s
 }
@@ -426,6 +440,16 @@ func (s *CustomGeoService) downloadToPathOnce(resourceURL, destPath string, last
 		_ = os.Remove(safeTmpPath)
 		return false, "", fmt.Errorf("%w: file too small", ErrCustomGeoDownload)
 	}
+	if existing := fileContentHash(safeDestPath); existing != "" && existing == fileContentHash(safeTmpPath) {
+		// Byte-identical refresh (server ignored If-Modified-Since): report
+		// skipped so no caller restarts Xray for a file that did not change.
+		_ = os.Remove(safeTmpPath)
+		updateModTime()
+		if newLastModified == "" && resp.Header.Get("Last-Modified") != "" {
+			newLastModified = resp.Header.Get("Last-Modified")
+		}
+		return true, newLastModified, nil
+	}
 
 	if err = os.Rename(safeTmpPath, safeDestPath); err != nil {
 		_ = os.Remove(safeTmpPath)
@@ -551,7 +575,7 @@ func (s *CustomGeoService) Update(id int, r *model.CustomGeoResource) error {
 			logger.Warningf("custom geo remove old path %s: %v", oldPath, err)
 		}
 	}
-	_, lm, err := s.downloadToPath(r.Url, r.LocalPath, cur.LastModified)
+	skipped, lm, err := s.downloadToPath(r.Url, r.LocalPath, cur.LastModified)
 	if err != nil {
 		return err
 	}
@@ -568,9 +592,11 @@ func (s *CustomGeoService) Update(id int, r *model.CustomGeoResource) error {
 	if err != nil {
 		return err
 	}
-	logger.Infof("custom geo updated id=%d", id)
-	if err = s.serverService.RestartXrayService(); err != nil {
-		logger.Warning("custom geo update: restart xray:", err)
+	logger.Infof("custom geo updated id=%d skipped=%v", id, skipped)
+	if !skipped || cur.Type != r.Type || cur.Alias != r.Alias || oldPath != r.LocalPath {
+		if err = s.serverService.RestartXrayService(); err != nil {
+			logger.Warning("custom geo update: restart xray:", err)
+		}
 	}
 	return nil
 }
@@ -610,20 +636,28 @@ func (s *CustomGeoService) GetAll() ([]model.CustomGeoResource, error) {
 }
 
 func (s *CustomGeoService) applyDownloadAndPersist(id int, onStartup bool) (displayName string, err error) {
+	displayName, _, err = s.applyDownloadAndPersistChanged(id, onStartup)
+	return displayName, err
+}
+
+// applyDownloadAndPersistChanged is applyDownloadAndPersist plus whether the file on
+// disk actually changed (false on a 304 / not-modified). Callers use it to avoid
+// restarting Xray, and dropping every live connection, for a refresh that changed nothing.
+func (s *CustomGeoService) applyDownloadAndPersistChanged(id int, onStartup bool) (displayName string, changed bool, err error) {
 	var r model.CustomGeoResource
 	if err := database.GetDB().First(&r, id).Error; err != nil {
 		if database.IsNotFound(err) {
-			return "", ErrCustomGeoNotFound
+			return "", false, ErrCustomGeoNotFound
 		}
-		return "", err
+		return "", false, err
 	}
 	displayName = s.fileNameFor(r.Type, r.Alias)
 	if err := s.syncAndSanitizeLocalPath(&r); err != nil {
-		return displayName, err
+		return displayName, false, err
 	}
 	sanitizedURL, sanitizeErr := s.sanitizeURL(r.Url)
 	if sanitizeErr != nil {
-		return displayName, sanitizeErr
+		return displayName, false, sanitizeErr
 	}
 	skipped, lm, err := s.downloadToPath(sanitizedURL, r.LocalPath, r.LastModified)
 	if err != nil {
@@ -632,7 +666,7 @@ func (s *CustomGeoService) applyDownloadAndPersist(id int, onStartup bool) (disp
 		} else {
 			logger.Warningf("custom geo manual update id=%d: %v", id, err)
 		}
-		return displayName, err
+		return displayName, false, err
 	}
 	now := time.Now().Unix()
 	updates := map[string]any{
@@ -646,7 +680,7 @@ func (s *CustomGeoService) applyDownloadAndPersist(id int, onStartup bool) (disp
 		} else {
 			logger.Warningf("custom geo manual update id=%d: persist metadata: %v", id, err)
 		}
-		return displayName, err
+		return displayName, false, err
 	}
 	if skipped {
 		if onStartup {
@@ -661,13 +695,16 @@ func (s *CustomGeoService) applyDownloadAndPersist(id int, onStartup bool) (disp
 			logger.Infof("custom geo manual update ok id=%d", id)
 		}
 	}
-	return displayName, nil
+	return displayName, !skipped, nil
 }
 
 func (s *CustomGeoService) TriggerUpdate(id int) (string, error) {
-	displayName, err := s.applyDownloadAndPersist(id, false)
+	displayName, changed, err := s.applyDownloadAndPersistChanged(id, false)
 	if err != nil {
 		return displayName, err
+	}
+	if !changed {
+		return displayName, nil // file unchanged: Xray keeps running, nobody is dropped
 	}
 	if err = s.serverService.RestartXrayService(); err != nil {
 		logger.Warning("custom geo manual update: restart xray:", err)
@@ -690,6 +727,7 @@ func (s *CustomGeoService) TriggerUpdateAll() (*CustomGeoUpdateAllResult, error)
 	if len(list) == 0 {
 		return res, nil
 	}
+	runs0, changed0 := s.defaultApplyRuns.Load(), s.defaultApplyChanged.Load()
 	for _, r := range list {
 		var name string
 		var applyErr error
@@ -708,7 +746,11 @@ func (s *CustomGeoService) TriggerUpdateAll() (*CustomGeoUpdateAllResult, error)
 			Id: r.Id, Alias: r.Alias, FileName: name,
 		})
 	}
-	if len(res.Succeeded) > 0 {
+	// Restart Xray only if some file really changed. A custom (test) apply hook never
+	// bumps the default counters, so it keeps the old always-restart behaviour.
+	ranDefault := s.defaultApplyRuns.Load() > runs0
+	anyChanged := !ranDefault || s.defaultApplyChanged.Load() > changed0
+	if len(res.Succeeded) > 0 && anyChanged {
 		var restartErr error
 		if s.updateAllRestart != nil {
 			restartErr = s.updateAllRestart()

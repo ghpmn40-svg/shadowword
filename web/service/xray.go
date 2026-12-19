@@ -838,6 +838,57 @@ func (s *XrayService) StopXray() error {
 	return errors.New("xray is not running")
 }
 
+// AdoptOrphanXray registers an Xray left running by a previous panel instance
+// as ours, without signalling it, and reports whether one was adopted. A panel
+// restart/upgrade then keeps every live connection on the core instead of
+// reaping and restarting it. Matching mirrors ReapOrphanXray (our cwd + the
+// bundled core name in cmdline), so a coexisting panel's core is never adopted.
+func (s *XrayService) AdoptOrphanXray() bool {
+	if s.IsXrayRunning() {
+		return true
+	}
+	myCwd, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(myCwd); err == nil {
+		myCwd = resolved
+	}
+	self := os.Getpid()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == self {
+			continue
+		}
+		cmdline, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+		if err != nil || !strings.Contains(string(cmdline), "xray-linux-amd64") {
+			continue
+		}
+		cwd, err := os.Readlink("/proc/" + e.Name() + "/cwd")
+		if err != nil || cwd != myCwd {
+			continue
+		}
+		xrayConfig, err := s.GetXrayConfig()
+		if err != nil {
+			logger.Warning("adopt xray: cannot build config:", err)
+			return false
+		}
+		adopted := xray.AdoptProcess(pid, xrayConfig)
+		if adopted == nil {
+			return false
+		}
+		p = adopted
+		isManuallyStopped.Store(false)
+		logger.Infof("adopted already-running Xray (pid %d); live connections stay up", pid)
+		return true
+	}
+	return false
+}
+
 // ReapOrphanXray kills a stray Xray left by a previous panel instance that never
 // stopped it — most importantly a self-update re-exec: syscall.Exec keeps the SAME
 // PID, so the old Xray survives as an orphaned child still holding 127.0.0.1:62790

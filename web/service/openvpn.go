@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -422,16 +423,95 @@ func (s *OpenVpnService) InitOpenVpn() {
 
 	logger.Info("OpenVPN: initializing services for", len(inbounds), "inbound(s)")
 
-	if err := s.GenerateAllConfigs(false); err != nil {
+	// Panel restart/upgrade: daemons from the previous panel instance may still
+	// be serving tunnels. Adopt them instead of replacing them, keep their live
+	// leases, and skip the nft reload when every desired transport was adopted —
+	// a panel restart must not disconnect a single subscription.
+	adopted, desired := s.adoptExistingOpenVpn(inbounds)
+	if err := s.GenerateAllConfigs(adopted > 0); err != nil {
 		logger.Warning("OpenVPN: failed to generate configs:", err)
 		return
 	}
-	if err := s.SetupRouting(); err != nil {
-		logger.Warning("OpenVPN: failed to setup routing:", err)
+	if adopted > 0 {
+		procMgr.RefreshSigByPrefix("openvpn-server-")
+	}
+	if desired == 0 || adopted < desired {
+		if err := s.SetupRouting(); err != nil {
+			logger.Warning("OpenVPN: failed to setup routing:", err)
+		}
 	}
 	if err := s.RestartServices(); err != nil {
 		logger.Warning("OpenVPN: failed to restart services:", err)
 	}
+}
+
+// adoptExistingOpenVpn registers already-running OpenVPN daemons for the
+// enabled transports with the process manager, matching by the exact
+// --config path in /proc/<pid>/cmdline. Returns (adopted, desired).
+func (s *OpenVpnService) adoptExistingOpenVpn(inbounds []*model.Inbound) (int, int) {
+	type want struct {
+		name, confPath, dir string
+	}
+	var wants []want
+	for _, inbound := range inbounds {
+		settings, err := s.parseSettings(inbound)
+		if err != nil {
+			continue
+		}
+		dir := s.configDir(inbound.Id)
+		for _, proto := range []string{"udp", "tcp"} {
+			on := inbound.Enable && (proto == "udp" && settings.udpEnabled() || proto == "tcp" && settings.tcpEnabled())
+			if !on {
+				continue
+			}
+			wants = append(wants, want{
+				name:     ovpnProcName(inbound.Id, proto),
+				confPath: fmt.Sprintf("%s/server-%s.conf", dir, proto),
+				dir:      dir,
+			})
+		}
+	}
+	if len(wants) == 0 {
+		return 0, 0
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0, len(wants)
+	}
+	self := os.Getpid()
+	adopted := 0
+	for _, w := range wants {
+		if procMgr.IsRunning(w.name) {
+			adopted++
+			continue
+		}
+		for _, e := range entries {
+			pid, err := strconv.Atoi(e.Name())
+			if err != nil || pid == self {
+				continue
+			}
+			cmdline, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+			if err != nil {
+				continue
+			}
+			args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+			matched := false
+			for i, a := range args {
+				if a == "--config" && i+1 < len(args) && args[i+1] == w.confPath {
+					matched = true
+				}
+			}
+			if !matched || len(args) == 0 || !strings.Contains(args[0], "openvpn") {
+				continue
+			}
+			if procMgr.Adopt(w.name, pid, s.ovpnBinaryPath(),
+				[]string{"--suppress-timestamps", "--config", w.confPath}, nil, w.dir) {
+				adopted++
+			}
+			break
+		}
+	}
+	return adopted, len(wants)
 }
 
 // GenerateAllConfigs regenerates all OpenVPN-related config files from the database

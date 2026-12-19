@@ -2115,13 +2115,21 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 	}()
 
 	needRestart := false
-	s.xrayApi.Init(p.GetAPIPort())
+	// A derived-inbound account (VPN dokodemo-door / relay socks) is not an Xray
+	// user: AddUser against its tag can only fail, and that failure used to set
+	// needRestart, restarting Xray and dropping every live connection on each
+	// account creation. The daemon reads the account from the DB/CCD itself.
+	derived := hasDerivedXrayInbound(oldInbound.Protocol)
+	if !derived {
+		s.xrayApi.Init(p.GetAPIPort())
+		defer s.xrayApi.Close()
+	}
 	for _, client := range clients {
 		if len(client.Email) > 0 {
 			if err = s.AddClientStat(tx, data.Id, &client); err != nil {
 				return false, err
 			}
-			if client.Enable {
+			if client.Enable && !derived {
 				cipher := ""
 				if oldInbound.Protocol == "shadowsocks" {
 					cipher = oldSettings["method"].(string)
@@ -2143,11 +2151,10 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 					needRestart = true
 				}
 			}
-		} else {
+		} else if !derived {
 			needRestart = true
 		}
 	}
-	s.xrayApi.Close()
 
 	return needRestart, tx.Save(oldInbound).Error
 }
@@ -2564,7 +2571,7 @@ func (s *InboundService) DelInboundClient(inboundId int, clientId string) (bool,
 				return false, err
 			}
 		}
-		if needApiDel && notDepleted {
+		if needApiDel && notDepleted && !hasDerivedXrayInbound(oldInbound.Protocol) {
 			s.xrayApi.Init(p.GetAPIPort())
 			err1 := s.xrayApi.RemoveUser(oldInbound.Tag, email)
 			if err1 == nil {
@@ -2818,7 +2825,10 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		}
 	}
 	needRestart := false
-	if len(oldEmail) > 0 {
+	if len(oldEmail) > 0 && hasDerivedXrayInbound(oldInbound.Protocol) {
+		// See AddInboundClient: not an Xray user, nothing to hot-swap, and a
+		// failed API call must not turn an account edit into an Xray restart.
+	} else if len(oldEmail) > 0 {
 		s.xrayApi.Init(p.GetAPIPort())
 		if oldClients[clientIndex].Enable {
 			err1 := s.xrayApi.RemoveUser(oldInbound.Tag, oldEmail)
@@ -5785,7 +5795,7 @@ func (s *InboundService) DelInboundClientByEmail(inboundId int, email string) (b
 			}
 		}
 
-		if needApiDel {
+		if needApiDel && !hasDerivedXrayInbound(oldInbound.Protocol) {
 			s.xrayApi.Init(p.GetAPIPort())
 			if err1 := s.xrayApi.RemoveUser(oldInbound.Tag, storedEmail); err1 == nil {
 				logger.Debug("Client deleted by api:", storedEmail)

@@ -368,11 +368,17 @@ func AutoExpandVpnRanges(protocol string) bool {
 	expanded := false
 	for _, ib := range inbounds {
 		before := ib.Settings
+		beforeRanges := settingsRangeSig(before)
 		if err := normalizeRanges(ib, ib.Id); err != nil {
 			logger.Warningf("range auto-expand skipped for inbound %d: %v", ib.Id, err)
 			continue
 		}
-		if ib.Settings != before {
+		// Compare the RANGES, not the raw settings string. normalizeRanges re-marshals
+		// the settings map (keys come out sorted, whitespace/escaping normalized), so the
+		// string differs from what the UI stored on practically every call even when no
+		// range moved. That false "expanded" made every add/edit-client restart OpenVPN
+		// (and drop all tunnels) for nothing.
+		if settingsRangeSig(ib.Settings) != beforeRanges {
 			if err := db.Model(&model.Inbound{}).Where("id = ?", ib.Id).Update("settings", ib.Settings).Error; err != nil {
 				logger.Warningf("range auto-expand persist failed for inbound %d: %v", ib.Id, err)
 			} else {
@@ -1152,4 +1158,21 @@ func vpnAccountDeviceIP(subnets []string, i, k, d int) string {
 		return ""
 	}
 	return fmt.Sprintf("%s.%d", subnet, hostBase+d)
+}
+
+// settingsRangeSig returns a stable signature of the address-plan fields of an
+// inbound's settings JSON (ipRanges, legacy ipRange, localIp). Two settings blobs
+// with the same signature give the daemon the same pool, whatever their key order.
+func settingsRangeSig(settings string) string {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(settings), &raw); err != nil {
+		return "\x00" + settings // unparseable: fall back to exact comparison
+	}
+	var ranges []string
+	if v, ok := raw["ipRanges"]; ok {
+		_ = json.Unmarshal(v, &ranges)
+	}
+	legacy := string(raw["ipRange"])
+	local := string(raw["localIp"])
+	return strings.Join(ranges, ",") + "|" + legacy + "|" + local
 }
