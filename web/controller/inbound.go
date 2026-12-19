@@ -218,20 +218,24 @@ func (a *InboundController) openVpnChanged(clientOnly bool) {
 	if err := a.openvpnService.GenerateAllConfigs(preserveLeases); err != nil {
 		logger.Warning("OpenVPN: config generation failed:", err)
 	}
-	if err := a.openvpnService.SetupRouting(); err != nil {
-		logger.Warning("OpenVPN: routing setup failed:", err)
-	}
-	// Adding/editing a client writes its client-config-dir block file without a
-	// restart; the running server reads it on the client's next connect. Restart only
-	// for inbound-level changes or a pool expansion.
+	// Adding/editing a client only writes its client-config-dir block file; the
+	// running server reads it on the client's next connect, and the dokodemo-door
+	// inbound already in Xray carries the new account on the default outbound.
+	// Reloading nft, restarting OpenVPN, or restarting Xray here would drop every
+	// live subscription for a change that needs none of them, so all three are
+	// reserved for inbound-level changes or a genuine pool expansion. (A new
+	// account's per-account Xray routing rule, if any, applies at the next Xray
+	// restart that happens for another reason.)
 	if !clientOnly || expanded {
+		if err := a.openvpnService.SetupRouting(); err != nil {
+			logger.Warning("OpenVPN: routing setup failed:", err)
+		}
 		if err := a.openvpnService.RestartServices(); err != nil {
 			logger.Warning("OpenVPN: service restart failed:", err)
 		}
+		a.xrayService.SetToNeedRestart()
 	}
 	a.openvpnService.KillDisabledSessions()
-	// OpenVPN routes through Xray via dokodemo-door, so Xray routing must refresh.
-	a.xrayService.SetToNeedRestart()
 }
 
 // onOcservChanged regenerates OpenConnect configs and restarts services when an
@@ -3011,7 +3015,12 @@ func (a *InboundController) reconcileForInbounds(inboundIds []int, needRestart b
 	// each time an operator added one vmess/vless/trojan account, which is what
 	// this used to do before the reconcile fan-out was factored out of the three
 	// client handlers.
-	xrayOnly := needRestart
+	// needRestart means "the account could not be hot-added to the running core".
+	// That only forces an Xray restart for Xray-native protocols: a VPN account
+	// lives in its daemon (CCD/RADIUS), not in Xray, and the dokodemo-door inbound
+	// carrying it is already running, so restarting Xray for a VPN client write
+	// drops every live connection and applies nothing.
+	xrayOnly := false
 	for protocol := range protocols {
 		switch protocol {
 		case model.L2TP:
@@ -3034,8 +3043,10 @@ func (a *InboundController) reconcileForInbounds(inboundIds []int, needRestart b
 			a.onGreClientChanged()
 		case model.MTPROTO:
 			a.onMtprotoClientChanged()
+			xrayOnly = true // paired socks account list is fixed at Xray config time
 		case model.SSH:
 			a.onSshClientChanged()
+			xrayOnly = true // paired socks account list is fixed at Xray config time
 		case model.WireGuard:
 			// Xray-native, so it needs the core restarted like every other default
 			// case below, but its peers do not exist until the keys and tunnel
@@ -3043,8 +3054,12 @@ func (a *InboundController) reconcileForInbounds(inboundIds []int, needRestart b
 			a.onWireguardXrayClientChanged()
 			xrayOnly = true
 		default:
-			// Nothing to do: the account is already in the running core if the API
-			// call succeeded, and needRestart already says so if it did not.
+			// Xray-native: the account is already in the running core if the API
+			// call succeeded; needRestart says it did not, and only a restart
+			// applies it then.
+			if needRestart {
+				xrayOnly = true
+			}
 		}
 	}
 	if xrayOnly {
