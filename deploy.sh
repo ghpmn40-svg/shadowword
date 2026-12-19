@@ -2,7 +2,7 @@
 # MmD
 set -euo pipefail
 
-REPO="Sir-MmD/vpn-ui"
+REPO="${VPN_UI_REPO:-Sir-MmD/vpn-ui}"   # point at your own fork to install its releases
 ASSET="vpn-ui-amd64"
 DEST_DIR="/opt/vpn-ui"
 DEST="$DEST_DIR/$ASSET"
@@ -115,7 +115,24 @@ if   command -v curl >/dev/null 2>&1; then DL="curl"
 elif command -v wget >/dev/null 2>&1; then DL="wget"
 else die "need 'curl' or 'wget' to download the release."; fi
 
+# Local binary: LOCAL_BIN=/path/to/vpn-ui-amd64, or a file named vpn-ui-amd64 sitting next
+# to this script / in the current directory. When one exists nothing is downloaded, so a
+# fresh install is just "upload the binary + this script, run it".
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
+LOCAL_BIN="${LOCAL_BIN:-}"
+if [[ -z "$LOCAL_BIN" ]]; then
+    for c in "$SELF_DIR/$ASSET" "$PWD/$ASSET"; do
+        [[ -f "$c" ]] && { LOCAL_BIN="$c"; break; }
+    done
+fi
+[[ -z "$LOCAL_BIN" || -f "$LOCAL_BIN" ]] || die "LOCAL_BIN=$LOCAL_BIN does not exist."
+
 # Resolve + download the latest release asset
+if [[ -n "$LOCAL_BIN" ]]; then
+    msg "Using local binary $LOCAL_BIN"
+    ver=""
+    act "mode:   ${GREEN}${MODE} from local file${R}"
+else
 msg "Fetching latest release of $REPO"
 
 # Best-effort: read the release tag from the /releases/latest redirect (display only).
@@ -130,6 +147,8 @@ if [[ "$MODE" == "update" ]]; then
 else
     act "mode:   ${GREEN}fresh install${R}"
 fi
+
+fi  # end of the release-lookup branch (skipped for a local binary)
 
 # Millisecond clock for the transfer rates below. GNU date has %3N; a date
 # without it (busybox) falls back to whole seconds, which only coarsens the rate.
@@ -300,9 +319,15 @@ trap 'dl_cleanup' EXIT
 trap 'dl_cleanup; exit 130' INT
 trap 'dl_cleanup; exit 143' TERM
 
+if [[ -n "$LOCAL_BIN" ]]; then
+    msg "Copying ${ASSET}"
+    cp -f "$LOCAL_BIN" "$tmp" || die "could not copy $LOCAL_BIN"
+    DL_BYTES="$(stat -c%s "$tmp")"; DL_SECS=0; DL_RATE=0
+else
 msg "Downloading ${ASSET}"
 fetch_asset "$DL_URL" "$tmp" \
     || die "download failed from $DL_URL — is there a published release with a '$ASSET' asset?"
+fi
 # Back to the plain tmp-file cleanup for the rest of the run: nothing below this
 # point owns a background job, so the download's signal handling ends here.
 trap - INT TERM
@@ -314,7 +339,7 @@ if command -v file >/dev/null 2>&1; then
 else
     [[ "$(head -c4 "$tmp")" == $'\x7fELF' ]] || die "downloaded file is not an ELF binary."
 fi
-ok "downloaded $(fmt_bytes "$DL_BYTES") in $(fmt_time "$DL_SECS")  (avg $(fmt_bytes "$DL_RATE")/s)"
+if [[ -n "$LOCAL_BIN" ]]; then ok "binary ready: $(fmt_bytes "$DL_BYTES")"; else ok "downloaded $(fmt_bytes "$DL_BYTES") in $(fmt_time "$DL_SECS")  (avg $(fmt_bytes "$DL_RATE")/s)"; fi
 
 # The panel's systemd unit name, resolved LAZILY (once per call) rather than pinned
 # at the top of the script, because the answer changes underneath us: before the
