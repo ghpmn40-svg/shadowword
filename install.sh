@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # One-link installer for the fixed vpn-ui fork:
 #
-#   bash <(curl -Ls https://raw.githubusercontent.com/ghpmn40-svg/vpn-ui-no-restart-fix/main/install.sh)
+#   bash <(curl -Ls https://raw.githubusercontent.com/ghpmn40-svg/shadowword/main/install.sh)
 #
 # Downloads this fork's deploy.sh and runs it against this fork's releases,
 # so the installed binary includes the no-restart fix (creating/editing a
 # user does not restart OpenVPN/Xray or disconnect subscriptions).
 set -euo pipefail
 
-REPO="ghpmn40-svg/vpn-ui-no-restart-fix"
+REPO="ghpmn40-svg/shadowword"
 TMP="$(mktemp)"
 trap 'rm -f "$TMP"' EXIT
 
