@@ -845,6 +845,8 @@ func (s *XrayService) SyncVpnRoutingHot() {
 		logger.Warning("VPN routing hot-sync: re-add backstop failed:", err)
 		return
 	}
+	// Drop any interim broad allow rule left by manual debugging.
+	_ = s.xrayAPI.RemoveRoutingRule("vpn-manual-valid")
 	logger.Debug("VPN routing hot-sync: valid sources refreshed in running core")
 }
 
