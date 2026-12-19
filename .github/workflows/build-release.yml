@@ -45,7 +45,10 @@ jobs:
           GOAMD64: v1
         run: |
           chmod +x build.sh
-          ./build.sh
+          # GOAMD64 in the environment leaks into the Docker daemon-bundle
+          # build and kills it (exit 4 after ocserv); Go's default is v1
+          # anyway, and the panel recompile below pins it explicitly.
+          env -u GOAMD64 ./build.sh
           # Recompile only the panel with baseline C flags. Passing
           # CGO_CFLAGS to the full build leaks into the Docker daemon-bundle
           # build and kills it (exit 4 after ocserv); the bundle and Xray
