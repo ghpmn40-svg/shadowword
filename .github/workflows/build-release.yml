@@ -51,9 +51,15 @@ jobs:
           # build and kills it (exit 4 after ocserv); the bundle and Xray
           # core from the first pass are already baseline (Alpine gcc /
           # GOAMD64=v1), only the panel's cgo objects need the march pin.
-          CGO_CFLAGS="-march=x86-64 -mtune=generic" \
-          CGO_CXXFLAGS="-march=x86-64 -mtune=generic" \
-            ./build.sh --quick
+          # The Ubuntu 24.04 runner's glibc crt objects themselves carry an
+          # x86-64-v2 note, so any dynamically linked binary built there
+          # refuses to exec on baseline CPUs no matter the march flags.
+          # Recompile the panel inside Debian bookworm (baseline glibc).
+          docker run --rm -v "$PWD":/src -w /src \
+            -e GOAMD64=v1 \
+            -e CGO_CFLAGS="-march=x86-64 -mtune=generic" \
+            -e CGO_CXXFLAGS="-march=x86-64 -mtune=generic" \
+            golang:bookworm ./build.sh --quick
           ls -lh build/out/
 
       - name: Verify CPU baseline
