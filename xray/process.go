@@ -134,6 +134,34 @@ func NewProcess(xrayConfig *Config) *Process {
 	return p
 }
 
+// AdoptProcess wraps an already-running Xray (started by a previous panel
+// instance) without signalling it, so a panel restart/upgrade keeps every
+// live connection on the core. A poller marks it exited when the pid dies,
+// since it is not our child and cannot be Wait()ed.
+func AdoptProcess(pid int, xrayConfig *Config) *Process {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return nil
+	}
+	inner := newProcess(xrayConfig)
+	inner.cmd = &exec.Cmd{Process: proc}
+	inner.refreshVersion()
+	inner.refreshAPIPort()
+	p := &Process{inner}
+	runtime.SetFinalizer(p, stopProcess)
+	go func() {
+		for {
+			time.Sleep(2 * time.Second)
+			if syscall.Kill(pid, 0) != nil {
+				inner.exitErr = errors.New("adopted xray process exited")
+				inner.cmd.ProcessState = &os.ProcessState{}
+				return
+			}
+		}
+	}()
+	return p
+}
+
 // NewTestProcess creates a new Xray process that uses a specific config file path.
 // Used for test runs (e.g. outbound test) so the main config.json is not overwritten.
 // The config file at configPath is removed when the process is stopped.
