@@ -179,6 +179,37 @@ func applySshOutboundsWith(config *xray.Config, tunnels []SshOutboundConfig) err
 	return nil
 }
 
+// ensureRoutingService adds RoutingService to the api services in the
+// generated config if the stored template does not list it.
+func ensureRoutingService(config *xray.Config) {
+	api := map[string]any{}
+	if len(config.API) > 0 {
+		if err := json.Unmarshal(config.API, &api); err != nil {
+			return
+		}
+	}
+	if _, ok := api["tag"]; !ok {
+		api["tag"] = "api"
+	}
+	var services []string
+	if raw, ok := api["services"].([]any); ok {
+		for _, s := range raw {
+			if str, ok := s.(string); ok {
+				services = append(services, str)
+			}
+		}
+	}
+	for _, s := range services {
+		if s == "RoutingService" {
+			return
+		}
+	}
+	api["services"] = append(services, "RoutingService")
+	if out, err := json.Marshal(api); err == nil {
+		config.API = out
+	}
+}
+
 // GetXrayConfig retrieves and builds the Xray configuration from settings and inbounds.
 func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 	templateConfig, err := s.settingService.GetXrayConfigTemplate()
@@ -191,6 +222,14 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// The VPN routing hot-sync (SyncVpnRoutingHot) talks to the core's
+	// RoutingService; templates saved before it existed list only
+	// Handler/Logger/Stats, and with RoutingService unregistered every
+	// hot-sync fails with "unknown service" and a newly created VPN user
+	// connects with no traffic. Force it into the api services on every
+	// config build, whatever the stored template says.
+	ensureRoutingService(xrayConfig)
 
 	// The socks outbound fronting each SSH tunnel is synthesized here rather than
 	// stored in the template, so the tunnel and the outbound that points at it can
