@@ -10,7 +10,7 @@ on:
       tag:
         description: Release tag to create
         required: true
-        default: v1.9.4-fix1
+        default: v1.9.4-fix2
   push:
     tags:
       - "v*"
@@ -35,11 +35,28 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build
+      - name: Build (x86-64 baseline, no AVX required)
+        env:
+          # Old QEMU VPS CPUs (no AVX/AVX2, sometimes no POPCNT) must run this.
+          # GOAMD64=v1 pins the Go code to the x86-64 baseline; the CGO flags
+          # stop the runner's gcc (Ubuntu defaults to x86-64-v2) from stamping
+          # the cgo/sqlite objects with a higher ISA level, which made glibc
+          # refuse to exec the binary: "CPU ISA level is lower than required".
+          GOAMD64: v1
+          CGO_CFLAGS: -march=x86-64 -mtune=generic
+          CGO_CXXFLAGS: -march=x86-64 -mtune=generic
         run: |
           chmod +x build.sh
           ./build.sh
           ls -lh build/out/
+
+      - name: Verify CPU baseline
+        run: |
+          if readelf -n build/out/vpn-ui-amd64 | grep -E 'x86-64-v[234]'; then
+            echo "binary requires a higher x86-64 ISA level; refusing to release" >&2
+            exit 1
+          fi
+          echo "OK: no x86-64-v2/v3/v4 requirement in ELF notes"
 
       - name: Publish release
         env:
