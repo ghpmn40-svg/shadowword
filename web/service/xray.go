@@ -31,6 +31,13 @@ var (
 )
 
 const (
+	// Rule tags for the VPN routing backstop (see translateVpnRoutingRules) and
+	// its hot-synced replacement, so client create/edit/delete can update the
+	// running core's rules through the API instead of restarting Xray.
+	vpnBackstopValidTag = "vpn-backstop-valid"
+	vpnBackstopBlockTag = "vpn-backstop-block"
+	vpnHotValidTag      = "vpn-hot-valid"
+
 	// How long the restart flag must go untouched before the restart fires. Long enough
 	// that adding several clients in a row is one restart, short enough that a single
 	// add is usable almost immediately.
@@ -710,8 +717,8 @@ func (s *XrayService) translateVpnRoutingRules(config *xray.Config) {
 	}
 	if blockTag != "" && len(validIPs) > 0 {
 		newRules = append(newRules,
-			map[string]any{"type": "field", "source": validIPs, "outboundTag": defaultTag},
-			map[string]any{"type": "field", "source": []any{vpnAddrSpace}, "outboundTag": blockTag},
+			map[string]any{"type": "field", "ruleTag": vpnBackstopValidTag, "source": validIPs, "outboundTag": defaultTag},
+			map[string]any{"type": "field", "ruleTag": vpnBackstopBlockTag, "source": []any{vpnAddrSpace}, "outboundTag": blockTag},
 		)
 		modified = true
 	}
@@ -724,6 +731,82 @@ func (s *XrayService) translateVpnRoutingRules(config *xray.Config) {
 	if data, err := json.Marshal(routing); err == nil {
 		config.RouterConfig = data
 	}
+}
+
+// SyncVpnRoutingHot refreshes the VPN backstop's valid-source list in the
+// RUNNING core after a client create/edit/delete, without restarting Xray.
+// The generated config enumerates every legitimate device IP -> default
+// outbound, then blackholes the rest of the VPN space; a client created after
+// the core started is absent from that list, so it connects (OpenVPN auth is
+// live) but every packet hits the blackhole. Appending alone cannot fix that
+// (the blackhole is earlier), so: append a fresh valid rule, remove the
+// blackhole, re-append it last. Existing connections are untouched.
+func (s *XrayService) SyncVpnRoutingHot() {
+	if !s.IsXrayRunning() {
+		return
+	}
+	vpnMap := BuildVpnEmailToIPMap()
+	if len(vpnMap) == 0 {
+		return
+	}
+	// Default/block tags from the running config's own outbounds, mirroring
+	// translateVpnRoutingRules.
+	defaultTag, blockTag := "direct", ""
+	if cfg := p.GetConfig(); cfg != nil {
+		var obs []map[string]any
+		if json.Unmarshal(cfg.OutboundConfigs, &obs) == nil {
+			for i, ob := range obs {
+				t, _ := ob["tag"].(string)
+				if i == 0 && t != "" {
+					defaultTag = t
+				}
+				if pr, _ := ob["protocol"].(string); pr == "blackhole" && t != "" {
+					blockTag = t
+				}
+			}
+		}
+	}
+	if blockTag == "" {
+		return
+	}
+	seen := make(map[string]bool)
+	var validIPs []string
+	for _, ips := range vpnMap {
+		for _, ip := range ips {
+			if ip != "" && !seen[ip] {
+				seen[ip] = true
+				validIPs = append(validIPs, ip)
+			}
+		}
+	}
+	if len(validIPs) == 0 {
+		return
+	}
+	if err := s.xrayAPI.Init(p.GetAPIPort()); err != nil {
+		logger.Warning("VPN routing hot-sync: xray api init failed:", err)
+		return
+	}
+	defer s.xrayAPI.Close()
+
+	validRule, _ := json.Marshal(map[string]any{
+		"type": "field", "ruleTag": vpnHotValidTag,
+		"source": validIPs, "outboundTag": defaultTag,
+	})
+	blockRule, _ := json.Marshal(map[string]any{
+		"type": "field", "ruleTag": vpnBackstopBlockTag,
+		"source": []string{vpnAddrSpace}, "outboundTag": blockTag,
+	})
+	_ = s.xrayAPI.RemoveRoutingRule(vpnHotValidTag)
+	if err := s.xrayAPI.AddRoutingRule(validRule); err != nil {
+		logger.Warning("VPN routing hot-sync: add valid rule failed:", err)
+		return
+	}
+	_ = s.xrayAPI.RemoveRoutingRule(vpnBackstopBlockTag)
+	if err := s.xrayAPI.AddRoutingRule(blockRule); err != nil {
+		logger.Warning("VPN routing hot-sync: re-add backstop failed:", err)
+		return
+	}
+	logger.Debug("VPN routing hot-sync: valid sources refreshed in running core")
 }
 
 // GetXrayTraffic fetches the current traffic statistics from the running Xray process.
